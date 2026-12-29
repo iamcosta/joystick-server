@@ -4,13 +4,31 @@ import tkinter as tk
 from tkinter import messagebox
 import pyvjoystick.vigem as vg
 
+try:
+    from screen_stream import (
+        StreamConfig,
+        StreamHTTPServer,
+        start_stream_server,
+        stop_stream_server,
+    )
+except ImportError:
+    from src.screen_stream import (
+        StreamConfig,
+        StreamHTTPServer,
+        start_stream_server,
+        stop_stream_server,
+    )
+
 HOST = "0.0.0.0"
 DEFAULT_PORT = 65432
+DEFAULT_STREAM_PORT = 8765
 
 # ── server / joystick state ────────────────────────────────────────────────────
 
 _server: socket.socket | None = None
 _server_thread: threading.Thread | None = None
+_stream_server: StreamHTTPServer | None = None
+_stream_thread: threading.Thread | None = None
 
 axisLX = float(0)
 axisLY = float(0)
@@ -255,7 +273,7 @@ class JoystickServerApp(tk.Tk):
         # port entry with accent border
         ef = tk.Frame(inner, bg=C["entry_bg"],
                       highlightbackground=C["accent2"], highlightthickness=1)
-        ef.pack(fill="x", pady=(0, 18))
+        ef.pack(fill="x", pady=(0, 14))
 
         self.port_var = tk.StringVar(value=str(DEFAULT_PORT))
         self.port_entry = tk.Entry(
@@ -268,6 +286,39 @@ class JoystickServerApp(tk.Tk):
             justify="center",
         )
         self.port_entry.pack(fill="x")
+
+        # screen stream toggle & port
+        stream_hdr = tk.Frame(inner, bg=C["surface"])
+        stream_hdr.pack(fill="x", pady=(0, 4))
+
+        self.stream_enabled_var = tk.BooleanVar(value=True)
+        self.stream_chk = tk.Checkbutton(
+            stream_hdr,
+            text="SCREEN STREAM PORT",
+            variable=self.stream_enabled_var,
+            font=("Segoe UI", 8, "bold"),
+            fg=C["text2"], bg=C["surface"],
+            activebackground=C["surface"], activeforeground=C["text"],
+            selectcolor=C["entry_bg"],
+            command=self._on_stream_toggle,
+        )
+        self.stream_chk.pack(side="left")
+
+        sef = tk.Frame(inner, bg=C["entry_bg"],
+                       highlightbackground=C["border"], highlightthickness=1)
+        sef.pack(fill="x", pady=(0, 18))
+
+        self.stream_port_var = tk.StringVar(value=str(DEFAULT_STREAM_PORT))
+        self.stream_port_entry = tk.Entry(
+            sef,
+            textvariable=self.stream_port_var,
+            font=("Consolas", 13, "bold"),
+            fg=C["text"], bg=C["entry_bg"],
+            insertbackground=C["accent2"],
+            relief="flat", highlightthickness=0, bd=8,
+            justify="center",
+        )
+        self.stream_port_entry.pack(fill="x")
 
         # toggle button (start / stop)
         self.toggle_btn = RoundButton(
@@ -297,7 +348,7 @@ class JoystickServerApp(tk.Tk):
 
         # ── footer ────────────────────────────────────────────────────────────
         tk.Frame(self, bg=C["border"], height=1).pack(fill="x")
-        tk.Label(self, text="UDP  ·  ViGEm  ·  Windows",
+        tk.Label(self, text="UDP  ·  MJPEG  ·  ViGEm  ·  Windows",
                  font=("Segoe UI", 8),
                  fg=C["muted"], bg=C["bg"], pady=10).pack()
 
@@ -321,8 +372,14 @@ class JoystickServerApp(tk.Tk):
         else:
             self._start()
 
+    def _on_stream_toggle(self):
+        if self._running:
+            return
+        state = "normal" if self.stream_enabled_var.get() else "disabled"
+        self.stream_port_entry.config(state=state)
+
     def _start(self):
-        global _server, _server_thread
+        global _server, _server_thread, _stream_server, _stream_thread
 
         port_text = self.port_var.get().strip()
         if not port_text.isdigit() or not (1 <= int(port_text) <= 65535):
@@ -332,12 +389,37 @@ class JoystickServerApp(tk.Tk):
             )
             return
 
+        stream_enabled = self.stream_enabled_var.get()
+        stream_port = None
+        if stream_enabled:
+            stream_port_text = self.stream_port_var.get().strip()
+            if not stream_port_text.isdigit() or not (1 <= int(stream_port_text) <= 65535):
+                messagebox.showerror(
+                    "Invalid stream port",
+                    "Please enter a stream port number between 1 and 65535.",
+                )
+                return
+            stream_port = int(stream_port_text)
+
         port = int(port_text)
         try:
             _server = create_server(HOST, port)
         except Exception as exc:
             messagebox.showerror("Start failed", str(exc))
             return
+
+        if stream_enabled and stream_port is not None:
+            try:
+                _stream_server, _stream_thread = start_stream_server(
+                    host=HOST,
+                    port=stream_port,
+                    config=StreamConfig(),
+                )
+            except Exception as exc:
+                close_server(_server)
+                _server = None
+                messagebox.showerror("Screen stream failed", str(exc))
+                return
 
         _server_thread = threading.Thread(
             target=joystick_control, args=(_server,), daemon=True
@@ -346,17 +428,27 @@ class JoystickServerApp(tk.Tk):
         self._running = True
 
         self.port_entry.config(state="disabled")
+        self.stream_chk.config(state="disabled")
+        self.stream_port_entry.config(state="disabled")
         self.toggle_btn.set_style("■   Stop Server", C["red"], C["red_h"])
-        self.status_var.set(f"Listening on port {port}")
+        if stream_enabled and stream_port is not None:
+            self.status_var.set(f"UDP :{port}  ·  Stream :{stream_port}")
+        else:
+            self.status_var.set(f"Listening on port {port}")
         self.status_lbl.config(fg=C["green_h"])
         self._pulse_on = True
         self._pulse()
 
     def _stop(self):
-        global _server, _server_thread
+        global _server, _server_thread, _stream_server, _stream_thread
 
         self._pulse_on = False
         self._running  = False
+
+        if _stream_server:
+            stop_stream_server(_stream_server)
+            _stream_server = None
+        _stream_thread = None
 
         if _server:
             close_server(_server)
@@ -364,6 +456,10 @@ class JoystickServerApp(tk.Tk):
         _server_thread = None
 
         self.port_entry.config(state="normal")
+        self.stream_chk.config(state="normal")
+        self.stream_port_entry.config(
+            state="normal" if self.stream_enabled_var.get() else "disabled"
+        )
         self.toggle_btn.set_style("▶   Start Server", C["green"], C["green_h"])
         self.status_var.set("Idle  —  server not running")
         self.status_lbl.config(fg=C["muted"])
@@ -371,6 +467,8 @@ class JoystickServerApp(tk.Tk):
 
     def _on_close(self):
         self._pulse_on = False
+        if _stream_server:
+            stop_stream_server(_stream_server)
         if _server:
             close_server(_server)
         self.destroy()

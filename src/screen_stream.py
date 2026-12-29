@@ -1,0 +1,160 @@
+"""Minimal MJPEG PC screen streaming server for joystick-app.
+
+Dependencies:
+    pip install mss pillow
+
+Usage:
+    python src/screen_stream.py --port 8765 --fps 30 --quality 60 --scale 0.75
+"""
+
+import argparse
+import io
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    import mss
+    from PIL import Image
+except ImportError as exc:
+    raise SystemExit(
+        f"Missing dependency: {exc}. Install with: pip install mss pillow"
+    ) from exc
+
+
+class StreamConfig:
+    def __init__(self, fps: int = 30, quality: int = 60, scale: float = 0.75, monitor: int = 1):
+        self.fps = max(1, fps)
+        self.quality = max(10, min(95, quality))
+        self.scale = max(0.2, min(1.0, scale))
+        self.monitor = monitor
+
+
+CONFIG = StreamConfig()
+
+
+class StreamHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, server_address, handler_class, config: StreamConfig | None = None):
+        self.config = config or StreamConfig()
+        self.stop_event = threading.Event()
+        super().__init__(server_address, handler_class)
+
+
+class MJPEGHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path not in ("/", "/stream"):
+            self.send_error(404)
+            return
+
+        config: StreamConfig = getattr(self.server, "config", CONFIG)
+        stop_event: threading.Event | None = getattr(self.server, "stop_event", None)
+
+        self.send_response(200)
+        self.send_header("Age", "0")
+        self.send_header("Cache-Control", "no-cache, private")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+        self.end_headers()
+
+        frame_interval = 1.0 / config.fps
+        with mss.mss() as sct:
+            mon_idx = min(config.monitor, len(sct.monitors) - 1)
+            monitor = sct.monitors[mon_idx]
+            try:
+                while not (stop_event and stop_event.is_set()):
+                    start = time.monotonic()
+                    shot = sct.grab(monitor)
+                    img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+                    if config.scale < 1.0:
+                        new_size = (
+                            max(1, int(img.width * config.scale)),
+                            max(1, int(img.height * config.scale)),
+                        )
+                        img = img.resize(new_size, Image.Resampling.BILINEAR)
+
+                    buf = io.BytesIO()
+                    img.save(buf, format="JPEG", quality=config.quality, optimize=False)
+                    jpeg = buf.getvalue()
+
+                    self.wfile.write(b"--frame\r\n")
+                    self.wfile.write(b"Content-Type: image/jpeg\r\n")
+                    self.wfile.write(f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii"))
+                    self.wfile.write(jpeg)
+                    self.wfile.write(b"\r\n")
+
+                    elapsed = time.monotonic() - start
+                    sleep_time = frame_interval - elapsed
+                    if sleep_time > 0:
+                        if stop_event:
+                            stop_event.wait(sleep_time)
+                        else:
+                            time.sleep(sleep_time)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
+    def log_message(self, format, *args):
+        print(f"[screen-stream] {self.address_string()} - {format % args}")
+
+
+def create_stream_server(
+    host: str = "0.0.0.0",
+    port: int = 8765,
+    config: StreamConfig | None = None,
+) -> StreamHTTPServer:
+    cfg = config or StreamConfig()
+    server = StreamHTTPServer((host, port), MJPEGHandler, config=cfg)
+    print(f"Screen stream listening on http://{host}:{port}/stream")
+    print(f"  fps={cfg.fps}, quality={cfg.quality}, scale={cfg.scale}, monitor={cfg.monitor}")
+    return server
+
+
+def start_stream_server(
+    host: str = "0.0.0.0",
+    port: int = 8765,
+    config: StreamConfig | None = None,
+) -> tuple[StreamHTTPServer, threading.Thread]:
+    server = create_stream_server(host=host, port=port, config=config)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def stop_stream_server(server: StreamHTTPServer):
+    server.stop_event.set()
+    server.shutdown()
+    server.server_close()
+    print("Screen stream server closed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="MJPEG PC screen stream server")
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--fps", type=int, default=30)
+    parser.add_argument("--quality", type=int, default=60)
+    parser.add_argument("--scale", type=float, default=0.75)
+    parser.add_argument("--monitor", type=int, default=1)
+    args = parser.parse_args()
+
+    global CONFIG
+    CONFIG = StreamConfig(
+        fps=args.fps,
+        quality=args.quality,
+        scale=args.scale,
+        monitor=args.monitor,
+    )
+
+    server = create_stream_server(host=args.host, port=args.port, config=CONFIG)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopping screen stream server.")
+    finally:
+        server.stop_event.set()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
