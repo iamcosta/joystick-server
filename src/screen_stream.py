@@ -9,6 +9,7 @@ Usage:
 
 import argparse
 import io
+import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,7 +24,7 @@ except ImportError as exc:
 
 
 class StreamConfig:
-    def __init__(self, fps: int = 30, quality: int = 60, scale: float = 0.75, monitor: int = 1):
+    def __init__(self, fps: int = 60, quality: int = 60, scale: float = 0.75, monitor: int = 1):
         self.fps = max(1, fps)
         self.quality = max(10, min(95, quality))
         self.scale = max(0.2, min(1.0, scale))
@@ -58,7 +59,13 @@ class MJPEGHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
         self.end_headers()
 
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
         frame_interval = 1.0 / config.fps
+        buf = io.BytesIO()
         with mss.mss() as sct:
             mon_idx = min(config.monitor, len(sct.monitors) - 1)
             monitor = sct.monitors[mon_idx]
@@ -72,17 +79,21 @@ class MJPEGHandler(BaseHTTPRequestHandler):
                             max(1, int(img.width * config.scale)),
                             max(1, int(img.height * config.scale)),
                         )
-                        img = img.resize(new_size, Image.Resampling.BILINEAR)
+                        img = img.resize(new_size, Image.Resampling.NEAREST)
 
-                    buf = io.BytesIO()
+                    buf.seek(0)
+                    buf.truncate()
                     img.save(buf, format="JPEG", quality=config.quality, optimize=False)
                     jpeg = buf.getvalue()
 
-                    self.wfile.write(b"--frame\r\n")
-                    self.wfile.write(b"Content-Type: image/jpeg\r\n")
-                    self.wfile.write(f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii"))
-                    self.wfile.write(jpeg)
-                    self.wfile.write(b"\r\n")
+                    payload = (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+                        + jpeg
+                        + b"\r\n"
+                    )
+                    self.wfile.write(payload)
 
                     elapsed = time.monotonic() - start
                     sleep_time = frame_interval - elapsed
@@ -132,7 +143,7 @@ def main():
     parser = argparse.ArgumentParser(description="MJPEG PC screen stream server")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--fps", type=int, default=30)
+    parser.add_argument("--fps", type=int, default=60)
     parser.add_argument("--quality", type=int, default=60)
     parser.add_argument("--scale", type=float, default=0.75)
     parser.add_argument("--monitor", type=int, default=1)
