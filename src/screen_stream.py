@@ -8,6 +8,7 @@ Usage:
 """
 
 import argparse
+import ctypes
 import io
 import socket
 import threading
@@ -21,11 +22,44 @@ except ImportError:
 
 try:
     import mss
-    from PIL import Image
+    from PIL import Image, ImageDraw
 except ImportError as exc:
     raise SystemExit(
         f"Missing dependency: {exc}. Install with: pip install mss pillow"
     ) from exc
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+_user32 = getattr(getattr(ctypes, "windll", None), "user32", None)
+
+
+def _draw_cursor(img: Image.Image, mon_left: int, mon_top: int, scale: float):
+    """Overlay the Windows mouse cursor onto the captured frame."""
+    if _user32 is None:
+        return
+    pt = _POINT()
+    if not _user32.GetCursorPos(ctypes.byref(pt)):
+        return
+    cx = int((pt.x - mon_left) * scale)
+    cy = int((pt.y - mon_top) * scale)
+    if cx < 0 or cy < 0 or cx >= img.width or cy >= img.height:
+        return
+    # Standard arrow pointer polygon (white fill, black outline)
+    s = max(0.8, min(1.4, scale + 0.35))
+    arrow = [
+        (cx, cy),
+        (cx, cy + int(16 * s)),
+        (cx + int(4 * s), cy + int(12 * s)),
+        (cx + int(7 * s), cy + int(18 * s)),
+        (cx + int(9 * s), cy + int(17 * s)),
+        (cx + int(6 * s), cy + int(11 * s)),
+        (cx + int(11 * s), cy + int(11 * s)),
+    ]
+    draw = ImageDraw.Draw(img)
+    draw.polygon(arrow, fill=(255, 255, 255), outline=(0, 0, 0))
 
 
 class StreamConfig:
@@ -72,13 +106,15 @@ class MJPEGHandler(BaseHTTPRequestHandler):
         frame_interval = 1.0 / config.fps
         buf = io.BytesIO()
 
-        def _send_image(img: Image.Image):
+        def _send_image(img: Image.Image, mon_left: int = 0, mon_top: int = 0):
             if config.scale < 1.0:
                 new_size = (
                     max(1, int(img.width * config.scale)),
                     max(1, int(img.height * config.scale)),
                 )
                 img = img.resize(new_size, Image.Resampling.NEAREST)
+
+            _draw_cursor(img, mon_left, mon_top, config.scale)
 
             buf.seek(0)
             buf.truncate()
@@ -140,6 +176,7 @@ class MJPEGHandler(BaseHTTPRequestHandler):
                                 max(1, int(img.height * config.scale)),
                             )
                             img = img.resize(new_size, Image.Resampling.NEAREST)
+                        _draw_cursor(img, 0, 0, config.scale)
                         local_buf.seek(0)
                         local_buf.truncate()
                         img.save(
@@ -203,7 +240,7 @@ class MJPEGHandler(BaseHTTPRequestHandler):
                     start = time.monotonic()
                     shot = sct.grab(monitor)
                     img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
-                    _send_image(img)
+                    _send_image(img, monitor["left"], monitor["top"])
 
                     elapsed = time.monotonic() - start
                     sleep_time = frame_interval - elapsed

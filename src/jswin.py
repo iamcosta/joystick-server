@@ -1,5 +1,10 @@
+import ctypes
+import json
+import os
+from pathlib import Path
 import socket
 import threading
+import time
 import tkinter as tk
 from tkinter import messagebox
 import pyvjoystick.vigem as vg
@@ -23,17 +28,199 @@ HOST = "0.0.0.0"
 DEFAULT_PORT = 65432
 DEFAULT_STREAM_PORT = 8765
 
+CONFIG_PATH = Path(os.getenv("APPDATA", Path.home())) / "JoystickServer" / "config.json"
+DEFAULT_CONFIG = {
+    "fps": 50,
+    "scale": 0.6,
+    "quality": 45,
+}
+
+
+def load_config() -> dict:
+    try:
+        if CONFIG_PATH.exists():
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {**DEFAULT_CONFIG, **data}
+    except Exception as exc:
+        print(f"Failed to load config: {exc}")
+    return dict(DEFAULT_CONFIG)
+
+
+def save_config(cfg: dict) -> None:
+    try:
+        CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    except Exception as exc:
+        print(f"Failed to save config: {exc}")
+
 # ── server / joystick state ────────────────────────────────────────────────────
 
 _server: socket.socket | None = None
 _server_thread: threading.Thread | None = None
+_mouse_thread: threading.Thread | None = None
+_mouse_stop_event = threading.Event()
 _stream_server: StreamHTTPServer | None = None
 _stream_thread: threading.Thread | None = None
+
+_state_lock = threading.Lock()
+_input_mode: str = "joystick"  # "joystick" | "mouse"
+_mouse_sensitivity: float = 14.0
+_mouse_left_down: bool = False
+_mouse_right_down: bool = False
+
+MOUSE_DEADZONE = 0.15
+MOUSE_TICK_HZ = 120
+SCROLL_MAX_DELTA = 120  # standard Windows wheel notch
 
 axisLX = float(0)
 axisLY = float(0)
 axisRX = float(0)
 axisRY = float(0)
+
+# ── Windows SendInput helpers (zero external deps) ─────────────────────────────
+
+INPUT_MOUSE = 0
+INPUT_KEYBOARD = 1
+
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_HWHEEL = 0x1000
+
+KEYEVENTF_KEYUP = 0x0002
+VK_ESCAPE = 0x1B  # Esc key
+VK_APPS = 0x5D    # Context menu key
+
+ULONG_PTR = ctypes.c_size_t
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", ctypes.c_ushort),
+        ("wScan", ctypes.c_ushort),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ULONG_PTR),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [
+        ("mi", _MOUSEINPUT),
+        ("ki", _KEYBDINPUT),
+    ]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_ulong),
+        ("union", _INPUT_UNION),
+    ]
+
+
+_user32 = ctypes.windll.user32
+
+
+def _send_mouse(dx: int = 0, dy: int = 0, data: int = 0, flags: int = 0):
+    inp = _INPUT(
+        type=INPUT_MOUSE,
+        union=_INPUT_UNION(mi=_MOUSEINPUT(dx, dy, data & 0xFFFFFFFF, flags, 0, 0)),
+    )
+    _user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+
+
+def _send_key(vk: int, key_up: bool = False):
+    flags = KEYEVENTF_KEYUP if key_up else 0
+    inp = _INPUT(
+        type=INPUT_KEYBOARD,
+        union=_INPUT_UNION(ki=_KEYBDINPUT(vk, 0, flags, 0, 0)),
+    )
+    _user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+
+
+def _release_mouse_buttons():
+    global _mouse_left_down, _mouse_right_down
+    if _mouse_left_down:
+        _send_mouse(flags=MOUSEEVENTF_LEFTUP)
+        _mouse_left_down = False
+    if _mouse_right_down:
+        _send_mouse(flags=MOUSEEVENTF_RIGHTUP)
+        _mouse_right_down = False
+
+
+def _apply_deadzone(value: float, deadzone: float = MOUSE_DEADZONE) -> float:
+    mag = abs(value)
+    if mag < deadzone:
+        return 0.0
+    scaled = (mag - deadzone) / (1.0 - deadzone)
+    # quadratic curve for fine precision at low tilt and fast movement at full tilt
+    curved = scaled * scaled
+    return curved if value >= 0 else -curved
+
+
+def _mouse_loop(stop_event: threading.Event):
+    interval = 1.0 / MOUSE_TICK_HZ
+    rem_x = 0.0
+    rem_y = 0.0
+    rem_scroll_y = 0.0
+    rem_scroll_x = 0.0
+
+    while not stop_event.is_set():
+        with _state_lock:
+            mode = _input_mode
+            sens = _mouse_sensitivity
+            lx, ly, rx, ry = axisLX, axisLY, axisRX, axisRY
+
+        if mode == "mouse":
+            mx = _apply_deadzone(lx) * sens
+            # axisLY is already inverted (+1 = up) for ViGEm; Windows Y grows downward
+            my = -_apply_deadzone(ly) * sens
+
+            rem_x += mx
+            rem_y += my
+            dx = int(rem_x)
+            dy = int(rem_y)
+            rem_x -= dx
+            rem_y -= dy
+
+            if dx != 0 or dy != 0:
+                _send_mouse(dx=dx, dy=dy, flags=MOUSEEVENTF_MOVE)
+
+            # Right stick scrolling (scaled smoothly by tick rate)
+            sy = _apply_deadzone(ry) * (SCROLL_MAX_DELTA * 0.35)
+            sx = _apply_deadzone(rx) * (SCROLL_MAX_DELTA * 0.35)
+            rem_scroll_y += sy
+            rem_scroll_x += sx
+            wdy = int(rem_scroll_y)
+            wdx = int(rem_scroll_x)
+            rem_scroll_y -= wdy
+            rem_scroll_x -= wdx
+
+            if wdy != 0:
+                _send_mouse(data=wdy, flags=MOUSEEVENTF_WHEEL)
+            if wdx != 0:
+                _send_mouse(data=wdx, flags=MOUSEEVENTF_HWHEEL)
+        else:
+            rem_x = rem_y = rem_scroll_y = rem_scroll_x = 0.0
+
+        time.sleep(interval)
+
+    _release_mouse_buttons()
 
 # ── networking helpers ─────────────────────────────────────────────────────────
 
@@ -55,8 +242,11 @@ def close_server(server: socket.socket):
 
 def joystick_control(server: socket.socket):
     global axisLX, axisLY, axisRX, axisRY
+    global _input_mode, _mouse_sensitivity
+    global _mouse_left_down, _mouse_right_down
 
     gp = vg.VX360Gamepad()
+    last_mode = "joystick"
     XBUTTON_MAPPER = {
         "304": vg.XUSB_BUTTON.XUSB_GAMEPAD_A,
         "305": vg.XUSB_BUTTON.XUSB_GAMEPAD_B,
@@ -77,49 +267,112 @@ def joystick_control(server: socket.socket):
         while True:
             data, addr = server.recvfrom(1024)
             recv_input: str = data.decode("utf-8")
-            if ":" in recv_input:
-                data_members = recv_input.split(":")
-                if data_members[0] == "BTN":
-                    if data_members[2] == "1":
-                        gp.press_button(button=XBUTTON_MAPPER[data_members[1]])
-                    elif data_members[2] == "0":
-                        gp.release_button(button=XBUTTON_MAPPER[data_members[1]])
-                if data_members[0] == "AXIS":
-                    if data_members[1] == "17":
-                        if data_members[2] == "-1":
-                            gp.press_button(button=XBUTTON_MAPPER["DPU"])
-                        elif data_members[2] == "1":
-                            gp.press_button(button=XBUTTON_MAPPER["DPD"])
-                        else:
-                            gp.release_button(button=XBUTTON_MAPPER["DPU"])
-                            gp.release_button(button=XBUTTON_MAPPER["DPD"])
-                    if data_members[1] == "16":
-                        if data_members[2] == "-1":
-                            gp.press_button(button=XBUTTON_MAPPER["DPL"])
-                        elif data_members[2] == "1":
-                            gp.press_button(button=XBUTTON_MAPPER["DPR"])
-                        else:
-                            gp.release_button(button=XBUTTON_MAPPER["DPL"])
-                            gp.release_button(button=XBUTTON_MAPPER["DPR"])
-                if data_members[1] == "5":
-                    gp.left_trigger_float(float(data_members[2]) / 1023)
-                if data_members[1] == "2":
-                    gp.right_trigger_float(float(data_members[2]) / 1023)
-                if data_members[1] == "0":
-                    axisLX = float(data_members[2]) / 32767
-                if data_members[1] == "1":
-                    axisLY = float(data_members[2]) / -32767
-                if data_members[1] == "3":
-                    axisRX = float(data_members[2]) / 32767
-                if data_members[1] == "4":
-                    axisRY = float(data_members[2]) / -32767
-                gp.left_joystick_float(x_value_float=axisLX, y_value_float=axisLY)
-                gp.right_joystick_float(x_value_float=axisRX, y_value_float=axisRY)
-                gp.update()
+            if ":" not in recv_input:
+                continue
+
+            data_members = recv_input.split(":")
+            msg_type = data_members[0]
+            if msg_type == "MODE" and len(data_members) >= 2:
+                requested = data_members[1].strip().lower()
+                if requested in ("joystick", "mouse"):
+                    with _state_lock:
+                        _input_mode = requested
+                continue
+            if msg_type == "SENS" and len(data_members) >= 2:
+                try:
+                    sens = max(1.0, min(40.0, float(data_members[1])))
+                    with _state_lock:
+                        _mouse_sensitivity = sens
+                except ValueError:
+                    pass
+                continue
+            if len(data_members) < 3:
+                continue
+            code = data_members[1]
+            val = data_members[2]
+
+            # Update shared analog state regardless of mode
+            if code == "0":
+                axisLX = float(val) / 32767
+            elif code == "1":
+                axisLY = float(val) / -32767
+            elif code == "3":
+                axisRX = float(val) / 32767
+            elif code == "4":
+                axisRY = float(val) / -32767
+
+            with _state_lock:
+                mode = _input_mode
+
+            # Handle clean transitions between modes
+            if mode != last_mode:
+                if mode == "mouse":
+                    gp.reset()
+                    gp.update()
+                else:
+                    _release_mouse_buttons()
+                last_mode = mode
+
+            if mode == "mouse":
+                if msg_type == "BTN":
+                    pressed = val == "1"
+                    if code == "305":  # B -> left click
+                        if pressed and not _mouse_left_down:
+                            _send_mouse(flags=MOUSEEVENTF_LEFTDOWN)
+                            _mouse_left_down = True
+                        elif not pressed and _mouse_left_down:
+                            _send_mouse(flags=MOUSEEVENTF_LEFTUP)
+                            _mouse_left_down = False
+                    elif code == "308":  # Y -> right click
+                        if pressed and not _mouse_right_down:
+                            _send_mouse(flags=MOUSEEVENTF_RIGHTDOWN)
+                            _mouse_right_down = True
+                        elif not pressed and _mouse_right_down:
+                            _send_mouse(flags=MOUSEEVENTF_RIGHTUP)
+                            _mouse_right_down = False
+                    elif code == "315":  # Start -> context menu key
+                        _send_key(VK_APPS, key_up=not pressed)
+                    elif code == "314":  # Back -> Esc key
+                        _send_key(VK_ESCAPE, key_up=not pressed)
+                continue
+
+            # ── Joystick (ViGEm) mode ─────────────────────────────────────────
+            if msg_type == "BTN" and code in XBUTTON_MAPPER:
+                if val == "1":
+                    gp.press_button(button=XBUTTON_MAPPER[code])
+                elif val == "0":
+                    gp.release_button(button=XBUTTON_MAPPER[code])
+            elif msg_type == "AXIS":
+                if code == "17":
+                    if val == "-1":
+                        gp.press_button(button=XBUTTON_MAPPER["DPU"])
+                    elif val == "1":
+                        gp.press_button(button=XBUTTON_MAPPER["DPD"])
+                    else:
+                        gp.release_button(button=XBUTTON_MAPPER["DPU"])
+                        gp.release_button(button=XBUTTON_MAPPER["DPD"])
+                elif code == "16":
+                    if val == "-1":
+                        gp.press_button(button=XBUTTON_MAPPER["DPL"])
+                    elif val == "1":
+                        gp.press_button(button=XBUTTON_MAPPER["DPR"])
+                    else:
+                        gp.release_button(button=XBUTTON_MAPPER["DPL"])
+                        gp.release_button(button=XBUTTON_MAPPER["DPR"])
+            if code == "5":
+                gp.left_trigger_float(float(val) / 1023)
+            if code == "2":
+                gp.right_trigger_float(float(val) / 1023)
+
+            gp.left_joystick_float(x_value_float=axisLX, y_value_float=axisLY)
+            gp.right_joystick_float(x_value_float=axisRX, y_value_float=axisRY)
+            gp.update()
     except OSError:
         print("Server socket closed, joystick loop stopped.")
     except Exception as exc:
         print(f"Joystick loop error: {exc}")
+    finally:
+        _release_mouse_buttons()
 
 # ── colour palette ─────────────────────────────────────────────────────────────
 
@@ -210,6 +463,7 @@ class JoystickServerApp(tk.Tk):
         self.configure(bg=C["bg"])
         self._running   = False
         self._pulse_on  = False
+        self._saved_cfg = load_config()
         self._build_ui()
 
     # ── layout ────────────────────────────────────────────────────────────────
@@ -348,9 +602,15 @@ class JoystickServerApp(tk.Tk):
             entry.pack(fill="x")
             return var, entry
 
-        self.fps_var, self.fps_entry = _make_cfg_field(cfg_row, "FPS", "50", padx=(0, 6))
-        self.scale_var, self.scale_entry = _make_cfg_field(cfg_row, "SCALE", "0.6", padx=(0, 6))
-        self.quality_var, self.quality_entry = _make_cfg_field(cfg_row, "QUALITY", "45")
+        self.fps_var, self.fps_entry = _make_cfg_field(
+            cfg_row, "FPS", str(self._saved_cfg.get("fps", 50)), padx=(0, 6)
+        )
+        self.scale_var, self.scale_entry = _make_cfg_field(
+            cfg_row, "SCALE", str(self._saved_cfg.get("scale", 0.6)), padx=(0, 6)
+        )
+        self.quality_var, self.quality_entry = _make_cfg_field(
+            cfg_row, "QUALITY", str(self._saved_cfg.get("quality", 45))
+        )
 
         # toggle button (start / stop)
         self.toggle_btn = RoundButton(
@@ -420,7 +680,7 @@ class JoystickServerApp(tk.Tk):
         self._set_stream_entries_state(state)
 
     def _start(self):
-        global _server, _server_thread, _stream_server, _stream_thread
+        global _server, _server_thread, _mouse_thread, _stream_server, _stream_thread
 
         port_text = self.port_var.get().strip()
         if not port_text.isdigit() or not (1 <= int(port_text) <= 65535):
@@ -454,6 +714,7 @@ class JoystickServerApp(tk.Tk):
                 )
                 return
             stream_cfg = StreamConfig(fps=fps, quality=quality, scale=scale)
+            save_config({"fps": fps, "scale": scale, "quality": quality})
 
         port = int(port_text)
         try:
@@ -475,6 +736,12 @@ class JoystickServerApp(tk.Tk):
                 messagebox.showerror("Screen stream failed", str(exc))
                 return
 
+        _mouse_stop_event.clear()
+        _mouse_thread = threading.Thread(
+            target=_mouse_loop, args=(_mouse_stop_event,), daemon=True
+        )
+        _mouse_thread.start()
+
         _server_thread = threading.Thread(
             target=joystick_control, args=(_server,), daemon=True
         )
@@ -494,10 +761,13 @@ class JoystickServerApp(tk.Tk):
         self._pulse()
 
     def _stop(self):
-        global _server, _server_thread, _stream_server, _stream_thread
+        global _server, _server_thread, _mouse_thread, _stream_server, _stream_thread
 
         self._pulse_on = False
         self._running  = False
+
+        _mouse_stop_event.set()
+        _mouse_thread = None
 
         if _stream_server:
             stop_stream_server(_stream_server)
@@ -508,6 +778,8 @@ class JoystickServerApp(tk.Tk):
             close_server(_server)
             _server = None
         _server_thread = None
+
+        _release_mouse_buttons()
 
         self.port_entry.config(state="normal")
         self.stream_chk.config(state="normal")
@@ -521,6 +793,16 @@ class JoystickServerApp(tk.Tk):
 
     def _on_close(self):
         self._pulse_on = False
+        try:
+            save_config({
+                "fps": int(self.fps_var.get().strip()),
+                "scale": float(self.scale_var.get().strip()),
+                "quality": int(self.quality_var.get().strip()),
+            })
+        except ValueError:
+            pass
+        _mouse_stop_event.set()
+        _release_mouse_buttons()
         if _stream_server:
             stop_stream_server(_stream_server)
         if _server:
