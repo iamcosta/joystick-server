@@ -306,7 +306,7 @@ class JoystickServerApp(tk.Tk):
 
         sef = tk.Frame(inner, bg=C["entry_bg"],
                        highlightbackground=C["border"], highlightthickness=1)
-        sef.pack(fill="x", pady=(0, 18))
+        sef.pack(fill="x", pady=(0, 12))
 
         self.stream_port_var = tk.StringVar(value=str(DEFAULT_STREAM_PORT))
         self.stream_port_entry = tk.Entry(
@@ -319,6 +319,38 @@ class JoystickServerApp(tk.Tk):
             justify="center",
         )
         self.stream_port_entry.pack(fill="x")
+
+        # stream config row: FPS, SCALE, QUALITY
+        cfg_row = tk.Frame(inner, bg=C["surface"])
+        cfg_row.pack(fill="x", pady=(0, 18))
+
+        def _make_cfg_field(parent, label, default_val, padx=(0, 0)):
+            col = tk.Frame(parent, bg=C["surface"])
+            col.pack(side="left", fill="x", expand=True, padx=padx)
+            tk.Label(
+                col, text=label,
+                font=("Segoe UI", 8, "bold"),
+                fg=C["text2"], bg=C["surface"],
+            ).pack(anchor="w", pady=(0, 4))
+            box = tk.Frame(col, bg=C["entry_bg"],
+                           highlightbackground=C["border"], highlightthickness=1)
+            box.pack(fill="x")
+            var = tk.StringVar(value=default_val)
+            entry = tk.Entry(
+                box,
+                textvariable=var,
+                font=("Consolas", 11, "bold"),
+                fg=C["text"], bg=C["entry_bg"],
+                insertbackground=C["accent2"],
+                relief="flat", highlightthickness=0, bd=6,
+                justify="center", width=6,
+            )
+            entry.pack(fill="x")
+            return var, entry
+
+        self.fps_var, self.fps_entry = _make_cfg_field(cfg_row, "FPS", "50", padx=(0, 6))
+        self.scale_var, self.scale_entry = _make_cfg_field(cfg_row, "SCALE", "0.6", padx=(0, 6))
+        self.quality_var, self.quality_entry = _make_cfg_field(cfg_row, "QUALITY", "45")
 
         # toggle button (start / stop)
         self.toggle_btn = RoundButton(
@@ -372,11 +404,20 @@ class JoystickServerApp(tk.Tk):
         else:
             self._start()
 
+    def _set_stream_entries_state(self, state: str):
+        for entry in (
+            self.stream_port_entry,
+            self.fps_entry,
+            self.scale_entry,
+            self.quality_entry,
+        ):
+            entry.config(state=state)
+
     def _on_stream_toggle(self):
         if self._running:
             return
         state = "normal" if self.stream_enabled_var.get() else "disabled"
-        self.stream_port_entry.config(state=state)
+        self._set_stream_entries_state(state)
 
     def _start(self):
         global _server, _server_thread, _stream_server, _stream_thread
@@ -391,6 +432,7 @@ class JoystickServerApp(tk.Tk):
 
         stream_enabled = self.stream_enabled_var.get()
         stream_port = None
+        stream_cfg = None
         if stream_enabled:
             stream_port_text = self.stream_port_var.get().strip()
             if not stream_port_text.isdigit() or not (1 <= int(stream_port_text) <= 65535):
@@ -400,6 +442,18 @@ class JoystickServerApp(tk.Tk):
                 )
                 return
             stream_port = int(stream_port_text)
+
+            try:
+                fps = int(self.fps_var.get().strip())
+                scale = float(self.scale_var.get().strip())
+                quality = int(self.quality_var.get().strip())
+            except ValueError:
+                messagebox.showerror(
+                    "Invalid stream config",
+                    "FPS and Quality must be integers; Scale must be a number (e.g. 0.75).",
+                )
+                return
+            stream_cfg = StreamConfig(fps=fps, quality=quality, scale=scale)
 
         port = int(port_text)
         try:
@@ -413,7 +467,7 @@ class JoystickServerApp(tk.Tk):
                 _stream_server, _stream_thread = start_stream_server(
                     host=HOST,
                     port=stream_port,
-                    config=StreamConfig(),
+                    config=stream_cfg,
                 )
             except Exception as exc:
                 close_server(_server)
@@ -429,7 +483,7 @@ class JoystickServerApp(tk.Tk):
 
         self.port_entry.config(state="disabled")
         self.stream_chk.config(state="disabled")
-        self.stream_port_entry.config(state="disabled")
+        self._set_stream_entries_state("disabled")
         self.toggle_btn.set_style("■   Stop Server", C["red"], C["red_h"])
         if stream_enabled and stream_port is not None:
             self.status_var.set(f"UDP :{port}  ·  Stream :{stream_port}")
@@ -457,8 +511,8 @@ class JoystickServerApp(tk.Tk):
 
         self.port_entry.config(state="normal")
         self.stream_chk.config(state="normal")
-        self.stream_port_entry.config(
-            state="normal" if self.stream_enabled_var.get() else "disabled"
+        self._set_stream_entries_state(
+            "normal" if self.stream_enabled_var.get() else "disabled"
         )
         self.toggle_btn.set_style("▶   Start Server", C["green"], C["green_h"])
         self.status_var.set("Idle  —  server not running")

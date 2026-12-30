@@ -15,6 +15,11 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
+    import dxcam
+except ImportError:
+    dxcam = None
+
+try:
     import mss
     from PIL import Image
 except ImportError as exc:
@@ -24,7 +29,7 @@ except ImportError as exc:
 
 
 class StreamConfig:
-    def __init__(self, fps: int = 60, quality: int = 60, scale: float = 0.75, monitor: int = 1):
+    def __init__(self, fps: int = 50, quality: int = 45, scale: float = 0.6, monitor: int = 1):
         self.fps = max(1, fps)
         self.quality = max(10, min(95, quality))
         self.scale = max(0.2, min(1.0, scale))
@@ -66,26 +71,109 @@ class MJPEGHandler(BaseHTTPRequestHandler):
 
         frame_interval = 1.0 / config.fps
         buf = io.BytesIO()
-        with mss.mss() as sct:
-            mon_idx = min(config.monitor, len(sct.monitors) - 1)
-            monitor = sct.monitors[mon_idx]
+
+        def _send_image(img: Image.Image):
+            if config.scale < 1.0:
+                new_size = (
+                    max(1, int(img.width * config.scale)),
+                    max(1, int(img.height * config.scale)),
+                )
+                img = img.resize(new_size, Image.Resampling.NEAREST)
+
+            buf.seek(0)
+            buf.truncate()
+            img.save(
+                buf,
+                format="JPEG",
+                quality=config.quality,
+                subsampling=2,
+                optimize=False,
+            )
+            jpeg = buf.getvalue()
+
+            payload = (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n"
+                + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+                + jpeg
+                + b"\r\n"
+            )
+            self.wfile.write(payload)
+
+        cam = None
+        if dxcam is not None:
+            try:
+                output_idx = max(0, config.monitor - 1)
+                cam = dxcam.create(output_idx=output_idx, output_color="BGRA")
+                cam.start(target_fps=config.fps, video_mode=True)
+            except Exception:
+                if cam is not None:
+                    try:
+                        cam.stop()
+                    except Exception:
+                        pass
+                cam = None
+
+        if cam is not None:
+            latest_lock = threading.Condition()
+            latest_state = {"jpeg": None, "seq": 0, "done": False}
+
+            def _capture_encode():
+                local_buf = io.BytesIO()
+                try:
+                    while not latest_state["done"] and not (stop_event and stop_event.is_set()):
+                        frame = cam.get_latest_frame()
+                        if frame is None:
+                            continue
+                        img = Image.frombuffer(
+                            "RGB",
+                            (frame.shape[1], frame.shape[0]),
+                            frame,
+                            "raw",
+                            "BGRX",
+                            0,
+                            1,
+                        )
+                        if config.scale < 1.0:
+                            new_size = (
+                                max(1, int(img.width * config.scale)),
+                                max(1, int(img.height * config.scale)),
+                            )
+                            img = img.resize(new_size, Image.Resampling.NEAREST)
+                        local_buf.seek(0)
+                        local_buf.truncate()
+                        img.save(
+                            local_buf,
+                            format="JPEG",
+                            quality=config.quality,
+                            subsampling=2,
+                            optimize=False,
+                        )
+                        jpeg = local_buf.getvalue()
+                        with latest_lock:
+                            latest_state["jpeg"] = jpeg
+                            latest_state["seq"] += 1
+                            latest_lock.notify()
+                finally:
+                    with latest_lock:
+                        latest_state["done"] = True
+                        latest_lock.notify()
+
+            producer = threading.Thread(target=_capture_encode, daemon=True)
+            producer.start()
+
+            last_seq = 0
             try:
                 while not (stop_event and stop_event.is_set()):
-                    start = time.monotonic()
-                    shot = sct.grab(monitor)
-                    img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
-                    if config.scale < 1.0:
-                        new_size = (
-                            max(1, int(img.width * config.scale)),
-                            max(1, int(img.height * config.scale)),
-                        )
-                        img = img.resize(new_size, Image.Resampling.NEAREST)
-
-                    buf.seek(0)
-                    buf.truncate()
-                    img.save(buf, format="JPEG", quality=config.quality, optimize=False)
-                    jpeg = buf.getvalue()
-
+                    with latest_lock:
+                        while latest_state["seq"] == last_seq and not latest_state["done"]:
+                            latest_lock.wait(timeout=0.5)
+                        if latest_state["done"] and latest_state["seq"] == last_seq:
+                            break
+                        jpeg = latest_state["jpeg"]
+                        last_seq = latest_state["seq"]
+                    if jpeg is None:
+                        continue
                     payload = (
                         b"--frame\r\n"
                         b"Content-Type: image/jpeg\r\n"
@@ -94,6 +182,28 @@ class MJPEGHandler(BaseHTTPRequestHandler):
                         + b"\r\n"
                     )
                     self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                with latest_lock:
+                    latest_state["done"] = True
+                    latest_lock.notify()
+                producer.join(timeout=1.0)
+                try:
+                    cam.stop()
+                except Exception:
+                    pass
+            return
+
+        with mss.mss() as sct:
+            mon_idx = min(config.monitor, len(sct.monitors) - 1)
+            monitor = sct.monitors[mon_idx]
+            try:
+                while not (stop_event and stop_event.is_set()):
+                    start = time.monotonic()
+                    shot = sct.grab(monitor)
+                    img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+                    _send_image(img)
 
                     elapsed = time.monotonic() - start
                     sleep_time = frame_interval - elapsed
@@ -143,9 +253,9 @@ def main():
     parser = argparse.ArgumentParser(description="MJPEG PC screen stream server")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--fps", type=int, default=60)
-    parser.add_argument("--quality", type=int, default=60)
-    parser.add_argument("--scale", type=float, default=0.75)
+    parser.add_argument("--fps", type=int, default=50)
+    parser.add_argument("--quality", type=int, default=45)
+    parser.add_argument("--scale", type=float, default=0.6)
     parser.add_argument("--monitor", type=int, default=1)
     args = parser.parse_args()
 
