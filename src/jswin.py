@@ -68,6 +68,7 @@ _input_mode: str = "joystick"  # "joystick" | "mouse"
 _mouse_sensitivity: float = 14.0
 _mouse_left_down: bool = False
 _mouse_right_down: bool = False
+_held_keys: set[int] = set()
 
 MOUSE_DEADZONE = 0.15
 MOUSE_TICK_HZ = 120
@@ -92,8 +93,18 @@ MOUSEEVENTF_WHEEL = 0x0800
 MOUSEEVENTF_HWHEEL = 0x1000
 
 KEYEVENTF_KEYUP = 0x0002
-VK_ESCAPE = 0x1B  # Esc key
-VK_APPS = 0x5D    # Context menu key
+VK_TAB = 0x09      # Tab key
+VK_SHIFT = 0x10    # Shift key
+VK_CONTROL = 0x11  # Ctrl key
+VK_MENU = 0x12     # Alt key
+VK_ESCAPE = 0x1B   # Esc key
+VK_LEFT = 0x25     # Left arrow
+VK_UP = 0x26       # Up arrow
+VK_RIGHT = 0x27    # Right arrow
+VK_DOWN = 0x28     # Down arrow
+VK_APPS = 0x5D     # Context menu key
+
+TRIGGER_KEY_THRESHOLD = 512  # ~50% press for analog LT/RT
 
 ULONG_PTR = ctypes.c_size_t
 
@@ -161,6 +172,18 @@ def _release_mouse_buttons():
     if _mouse_right_down:
         _send_mouse(flags=MOUSEEVENTF_RIGHTUP)
         _mouse_right_down = False
+    for vk in list(_held_keys):
+        _send_key(vk, key_up=True)
+    _held_keys.clear()
+
+
+def _set_key_state(vk: int, pressed: bool):
+    if pressed and vk not in _held_keys:
+        _send_key(vk, key_up=False)
+        _held_keys.add(vk)
+    elif not pressed and vk in _held_keys:
+        _send_key(vk, key_up=True)
+        _held_keys.discard(vk)
 
 
 def _apply_deadzone(value: float, deadzone: float = MOUSE_DEADZONE) -> float:
@@ -215,10 +238,10 @@ def _mouse_loop(stop_event: threading.Event):
                 _send_mouse(data=wdy, flags=MOUSEEVENTF_WHEEL)
             if wdx != 0:
                 _send_mouse(data=wdx, flags=MOUSEEVENTF_HWHEEL)
+            stop_event.wait(interval)
         else:
             rem_x = rem_y = rem_scroll_y = rem_scroll_x = 0.0
-
-        time.sleep(interval)
+            stop_event.wait(0.05)
 
     _release_mouse_buttons()
 
@@ -331,9 +354,24 @@ def joystick_control(server: socket.socket):
                             _send_mouse(flags=MOUSEEVENTF_RIGHTUP)
                             _mouse_right_down = False
                     elif code == "315":  # Start -> context menu key
-                        _send_key(VK_APPS, key_up=not pressed)
+                        _set_key_state(VK_APPS, pressed)
                     elif code == "314":  # Back -> Esc key
-                        _send_key(VK_ESCAPE, key_up=not pressed)
+                        _set_key_state(VK_ESCAPE, pressed)
+                    elif code == "310":  # LB -> Shift
+                        _set_key_state(VK_SHIFT, pressed)
+                    elif code == "311":  # RB -> Tab
+                        _set_key_state(VK_TAB, pressed)
+                elif msg_type == "AXIS":
+                    if code == "5":  # LT -> Ctrl
+                        _set_key_state(VK_CONTROL, float(val) >= TRIGGER_KEY_THRESHOLD)
+                    elif code == "2":  # RT -> Alt
+                        _set_key_state(VK_MENU, float(val) >= TRIGGER_KEY_THRESHOLD)
+                    elif code == "17":  # D-Pad Y -> Up / Down
+                        _set_key_state(VK_UP, val == "-1")
+                        _set_key_state(VK_DOWN, val == "1")
+                    elif code == "16":  # D-Pad X -> Left / Right
+                        _set_key_state(VK_LEFT, val == "-1")
+                        _set_key_state(VK_RIGHT, val == "1")
                 continue
 
             # ── Joystick (ViGEm) mode ─────────────────────────────────────────

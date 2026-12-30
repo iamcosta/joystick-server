@@ -36,6 +36,27 @@ class _POINT(ctypes.Structure):
 _user32 = getattr(getattr(ctypes, "windll", None), "user32", None)
 
 
+_CURSOR_BASE = (
+    (0, 0),
+    (0, 16),
+    (4, 12),
+    (7, 18),
+    (9, 17),
+    (6, 11),
+    (11, 11),
+)
+_cursor_cache: dict[float, tuple[tuple[int, int], ...]] = {}
+
+
+def _get_cursor_offsets(scale: float) -> tuple[tuple[int, int], ...]:
+    offsets = _cursor_cache.get(scale)
+    if offsets is None:
+        s = max(0.8, min(1.4, scale + 0.35))
+        offsets = tuple((int(x * s), int(y * s)) for x, y in _CURSOR_BASE)
+        _cursor_cache[scale] = offsets
+    return offsets
+
+
 def _draw_cursor(img: Image.Image, mon_left: int, mon_top: int, scale: float):
     """Overlay the Windows mouse cursor onto the captured frame."""
     if _user32 is None:
@@ -47,19 +68,9 @@ def _draw_cursor(img: Image.Image, mon_left: int, mon_top: int, scale: float):
     cy = int((pt.y - mon_top) * scale)
     if cx < 0 or cy < 0 or cx >= img.width or cy >= img.height:
         return
-    # Standard arrow pointer polygon (white fill, black outline)
-    s = max(0.8, min(1.4, scale + 0.35))
-    arrow = [
-        (cx, cy),
-        (cx, cy + int(16 * s)),
-        (cx + int(4 * s), cy + int(12 * s)),
-        (cx + int(7 * s), cy + int(18 * s)),
-        (cx + int(9 * s), cy + int(17 * s)),
-        (cx + int(6 * s), cy + int(11 * s)),
-        (cx + int(11 * s), cy + int(11 * s)),
-    ]
-    draw = ImageDraw.Draw(img)
-    draw.polygon(arrow, fill=(255, 255, 255), outline=(0, 0, 0))
+    offsets = _get_cursor_offsets(scale)
+    arrow = [(cx + ox, cy + oy) for ox, oy in offsets]
+    ImageDraw.Draw(img).polygon(arrow, fill=(255, 255, 255), outline=(0, 0, 0))
 
 
 class StreamConfig:
@@ -160,6 +171,10 @@ class MJPEGHandler(BaseHTTPRequestHandler):
                     while not latest_state["done"] and not (stop_event and stop_event.is_set()):
                         frame = cam.get_latest_frame()
                         if frame is None:
+                            if stop_event:
+                                stop_event.wait(0.002)
+                            else:
+                                time.sleep(0.002)
                             continue
                         img = Image.frombuffer(
                             "RGB",
